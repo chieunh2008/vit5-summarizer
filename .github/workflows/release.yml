@@ -15,6 +15,43 @@ permissions:
   contents: write
 
 jobs:
+  export-onnx-model:
+    name: Export & Upload ViT5 ONNX INT8 Model
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install export dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "optimum[onnxruntime]" "transformers<5" sentencepiece onnx onnxruntime protobuf
+
+      - name: Export and quantize ViT5 to ONNX INT8
+        run: |
+          python model/export_onnx.py --output-dir models_onnx
+          python model/test_onnx_parity.py
+
+      - name: Upload ONNX INT8 assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --title "ViT5 Summarizer $RELEASE_TAG" --notes "Vietnamese Text Summarizer powered by ViT5 (ONNX INT8) — Windows .exe & Android .apk demos."
+          fi
+          gh release upload "$RELEASE_TAG" \
+            models_onnx/tokenizer.json \
+            models_onnx/encoder_model_quantized.onnx \
+            models_onnx/decoder_model_merged_quantized.onnx \
+            --clobber
+
   build-windows:
     name: Build Windows .exe (Python + PyInstaller)
     runs-on: windows-latest
