@@ -53,9 +53,9 @@ val SAMPLE_ARTICLES = listOf(
 )
 
 enum class LengthPreset(val label: String, val maxTokens: Int) {
-    SHORT("Ngắn (64)", 64),
-    MEDIUM("Vừa (128)", 128),
-    LONG("Dài (256)", 256),
+    SHORT("Ngắn (128)", 128),
+    MEDIUM("Vừa (256)", 256),
+    LONG("Dài (384)", 384),
 }
 
 private enum class ModelState {
@@ -504,17 +504,32 @@ fun SummarizerScreen() {
                                 ((1.0 - outputWords.toDouble() / inputWords.toDouble()) * 100.0)
                                     .coerceIn(0.0, 99.0)
                             } else 0.0
+                            val chunkInfo = if (res.chunksProcessed > 1) " • ${res.chunksProcessed} đoạn" else ""
                             Text(
                                 text = String.format(
                                     Locale.US,
-                                    "%d từ • Rút gọn %.0f%% • %.2fs",
-                                    outputWords, ratio, res.elapsedSeconds
+                                    "%d từ • Rút gọn %.0f%%%s • %.2fs",
+                                    outputWords, ratio, chunkInfo, res.elapsedSeconds
                                 ),
                                 fontSize = 12.sp,
                                 color = AppColors.Primary,
                                 fontWeight = FontWeight.Medium,
                             )
                         }
+                    }
+
+                    val warn = lastResult?.warning
+                    if (!warn.isNullOrBlank()) {
+                        Text(
+                            text = warn,
+                            fontSize = 12.sp,
+                            color = AppColors.LoadingText,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(AppColors.LoadingBg)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
                     }
 
                     Box(

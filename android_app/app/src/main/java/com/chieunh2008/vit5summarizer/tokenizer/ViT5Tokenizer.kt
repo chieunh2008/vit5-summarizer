@@ -127,7 +127,7 @@ class ViT5Tokenizer(tokenizerJsonFile: File) {
         return symbols
     }
 
-    fun encode(text: String, addEos: Boolean = true, maxLength: Int = 512): LongArray {
+    fun encode(text: String, addEos: Boolean = true, maxLength: Int = 1024): LongArray {
         val normalized = normalize(text)
         val ids = ArrayList<Int>()
         for (piece in preTokenize(normalized)) {
@@ -163,7 +163,7 @@ class ViT5Tokenizer(tokenizerJsonFile: File) {
                 sb.append(idToToken[tid])
             }
         }
-        var text = sb.toString().replace(METASPACE, ' ')
+        var text = Normalizer.normalize(sb.toString().replace(METASPACE, ' '), Normalizer.Form.NFC)
         text = MULTI_SPACE_REGEX.replace(text, " ").trim()
         text = PUNCT_BEFORE_REGEX.replace(text, "$1")
         text = PUNCT_AFTER_REGEX.replace(text, "$1")

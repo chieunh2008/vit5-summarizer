@@ -69,9 +69,9 @@ SAMPLE_ARTICLES = [
 ]
 
 LENGTH_PRESETS = [
-    ("Ngắn (64)", 64),
-    ("Vừa (128)", 128),
-    ("Dài (256)", 256),
+    ("Ngắn (128)", 128),
+    ("Vừa (256)", 256),
+    ("Dài (384)", 384),
 ]
 
 
@@ -84,13 +84,14 @@ class ViT5SummarizerApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("ViT5 Summarizer")
-        self.geometry("760x820")
-        self.minsize(640, 700)
+        self.geometry("760x840")
+        self.minsize(640, 720)
         self.configure(bg=BG_COLOR)
 
         self.summarizer: Optional[ViT5Summarizer] = None
         self.model_state: str = "NOT_DOWNLOADED"
-        self.selected_max_tokens = tk.IntVar(value=128)
+        self.selected_max_tokens = tk.IntVar(value=256)
+        self.use_beam_search = tk.BooleanVar(value=True)
         self._cancel_download = threading.Event()
         self._worker_busy = False
 
@@ -341,6 +342,20 @@ class ViT5SummarizerApp(tk.Tk):
             b.pack(side="left", fill="x", expand=True, padx=(0, 8))
             self._preset_buttons[val] = b
         self._refresh_preset_styles()
+
+        beam_row = tk.Frame(opt_card, bg=SURFACE_COLOR)
+        beam_row.pack(fill="x", pady=(0, 8))
+        tk.Checkbutton(
+            beam_row,
+            text="Beam Search (num_beams=4 — chính xác hơn, hỗ trợ tự động chia đoạn >1024 token)",
+            variable=self.use_beam_search,
+            font=(self._font_family, 9),
+            fg=TEXT_SECONDARY,
+            bg=SURFACE_COLOR,
+            activebackground=SURFACE_COLOR,
+            selectcolor=SURFACE_COLOR,
+            cursor="hand2",
+        ).pack(side="left")
 
         self.summarize_btn = tk.Button(
             opt_card,
@@ -645,13 +660,17 @@ class ViT5SummarizerApp(tk.Tk):
 
         self._worker_busy = True
         max_tokens = self.selected_max_tokens.get()
+        num_beams = 4 if self.use_beam_search.get() else 1
         in_words = count_words(text)
         self._set_status("SUMMARIZING")
 
         def worker() -> None:
             try:
                 res: SummaryResult = self.summarizer.summarize(
-                    text, max_new_tokens=max_tokens
+                    text,
+                    max_new_tokens=max_tokens,
+                    max_input_tokens=1024,
+                    num_beams=num_beams,
                 )
                 self.after(0, lambda r=res: self._on_summarize_done(r, in_words))
             except Exception as exc:
@@ -665,10 +684,14 @@ class ViT5SummarizerApp(tk.Tk):
     def _on_summarize_done(self, res: SummaryResult, in_words: int) -> None:
         out_words = count_words(res.summary)
         ratio = max(0.0, min(99.0, (1.0 - out_words / in_words) * 100.0)) if in_words > 0 else 0.0
+        chunk_info = f" • {res.chunks_processed} đoạn" if res.chunks_processed > 1 else ""
         self.output_stats.configure(
-            text=f"{out_words} từ • Rút gọn {ratio:.0f}% • {res.elapsed_seconds:.2f}s"
+            text=f"{out_words} từ • Rút gọn {ratio:.0f}%{chunk_info} • {res.elapsed_seconds:.2f}s"
         )
-        self._set_output_text(res.summary, is_placeholder=False)
+        display_text = res.summary
+        if res.warning:
+            display_text = f"[{res.warning}]\n\n{res.summary}"
+        self._set_output_text(display_text, is_placeholder=False)
         self._set_status("READY")
 
 
