@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+*.exe
+*.spec.bak
+
+# ONNX models & downloads (hosted on GitHub Releases, not committed to git)
+models_onnx/
+*.onnx
+*.onnx_data
+*.bin
+*.h5
+*.msgpack
+
+# Android / Gradle
+android_app/.gradle/
+android_app/build/
+android_app/app/build/
+android_app/local.properties
+android_app/.idea/
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
