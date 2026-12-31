@@ -11,6 +11,7 @@ import java.io.Closeable
 import java.io.File
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
+import java.text.Normalizer
 import kotlin.coroutines.coroutineContext
 
 data class SummaryResult(
@@ -18,11 +19,18 @@ data class SummaryResult(
     val inputTokens: Int,
     val outputTokens: Int,
     val elapsedSeconds: Double,
+    val chunksProcessed: Int = 1,
+    val keywordOverlap: Double = 1.0,
+    val warning: String? = null,
 )
 
 /**
  * Standalone ViT5 Vietnamese text summarization model powered by ONNX Runtime Android.
- * Mirrors `vit5_summarizer/model.py` 1:1 (encoder + merged KV-cache decoder).
+ * Mirrors `vit5_summarizer/model.py`:
+ *  - 1024-token context window + automatic overlapping chunking for long texts
+ *  - KV-cache merged decoder
+ *  - Repetition penalty, no-repeat n-gram blocking, min_new_tokens
+ *  - Off-topic keyword-overlap detection with automatic fallback retry
  */
 class ViT5Summarizer private constructor(
     private val env: OrtEnvironment,
@@ -33,11 +41,14 @@ class ViT5Summarizer private constructor(
 
     suspend fun summarize(
         text: String,
-        maxNewTokens: Int = 128,
-        minNewTokens: Int = 12,
-        repetitionPenalty: Float = 1.15f,
+        maxNewTokens: Int = 256,
+        minNewTokens: Int = 20,
+        repetitionPenalty: Float = 1.25f,
         noRepeatNgramSize: Int = 3,
-        maxInputTokens: Int = 512,
+        maxInputTokens: Int = 1024,
+        chunkSize: Int = 800,
+        chunkOverlap: Int = 100,
+        minKeywordOverlap: Double = 0.25,
     ): SummaryResult = withContext(Dispatchers.Default) {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) {
@@ -45,8 +56,163 @@ class ViT5Summarizer private constructor(
         }
 
         val startNs = System.nanoTime()
+        val fullTokens = tokenizer.encode(formatPrompt(cleaned), addEos = true, maxLength = 100_000).size
 
-        val prompt = if (cleaned.lowercase().startsWith("vietnews:")) cleaned else "vietnews: $cleaned"
+        if (fullTokens > maxInputTokens) {
+            return@withContext summarizeLongText(
+                cleaned = cleaned,
+                fullTokens = fullTokens,
+                maxNewTokens = maxNewTokens,
+                minNewTokens = minNewTokens,
+                repetitionPenalty = repetitionPenalty,
+                noRepeatNgramSize = noRepeatNgramSize,
+                maxInputTokens = maxInputTokens,
+                chunkSize = chunkSize,
+                chunkOverlap = chunkOverlap,
+                minKeywordOverlap = minKeywordOverlap,
+                startNs = startNs,
+            )
+        }
+
+        val res = summarizeWithFallback(
+            text = cleaned,
+            maxNewTokens = maxNewTokens,
+            minNewTokens = minNewTokens,
+            repetitionPenalty = repetitionPenalty,
+            noRepeatNgramSize = noRepeatNgramSize,
+            maxInputTokens = maxInputTokens,
+            minKeywordOverlap = minKeywordOverlap,
+        )
+        res.copy(elapsedSeconds = (System.nanoTime() - startNs) / 1_000_000_000.0)
+    }
+
+    private suspend fun summarizeLongText(
+        cleaned: String,
+        fullTokens: Int,
+        maxNewTokens: Int,
+        minNewTokens: Int,
+        repetitionPenalty: Float,
+        noRepeatNgramSize: Int,
+        maxInputTokens: Int,
+        chunkSize: Int,
+        chunkOverlap: Int,
+        minKeywordOverlap: Double,
+        startNs: Long,
+    ): SummaryResult {
+        val chunks = splitIntoChunks(cleaned, chunkSize, chunkOverlap)
+        if (chunks.size <= 1) {
+            val res = summarizeWithFallback(
+                text = cleaned,
+                maxNewTokens = maxNewTokens,
+                minNewTokens = minNewTokens,
+                repetitionPenalty = repetitionPenalty,
+                noRepeatNgramSize = noRepeatNgramSize,
+                maxInputTokens = maxInputTokens,
+                minKeywordOverlap = minKeywordOverlap,
+            )
+            return res.copy(elapsedSeconds = (System.nanoTime() - startNs) / 1_000_000_000.0)
+        }
+
+        val perChunkMax = maxNewTokens.coerceIn(96, 160)
+        val perChunkMin = minNewTokens.coerceAtMost(20)
+        val partials = ArrayList<String>(chunks.size)
+        for (chunk in chunks) {
+            coroutineContext.ensureActive()
+            val cRes = summarizeWithFallback(
+                text = chunk,
+                maxNewTokens = perChunkMax,
+                minNewTokens = perChunkMin,
+                repetitionPenalty = repetitionPenalty,
+                noRepeatNgramSize = noRepeatNgramSize,
+                maxInputTokens = maxInputTokens,
+                minKeywordOverlap = minKeywordOverlap,
+            )
+            if (cRes.summary.isNotBlank()) partials.add(cRes.summary)
+        }
+
+        val combined = partials.joinToString(" ").trim()
+        val finalRes = summarizeWithFallback(
+            text = combined,
+            maxNewTokens = maxNewTokens,
+            minNewTokens = minNewTokens,
+            repetitionPenalty = repetitionPenalty,
+            noRepeatNgramSize = noRepeatNgramSize,
+            maxInputTokens = maxInputTokens,
+            minKeywordOverlap = minKeywordOverlap,
+        )
+        val overlap = computeKeywordOverlap(cleaned, finalRes.summary)
+        val warning = if (overlap < minKeywordOverlap) {
+            "Cảnh báo: Bản tóm tắt có độ trùng khớp từ khóa thấp (${(overlap * 100).toInt()}%) so với văn bản gốc."
+        } else null
+
+        return SummaryResult(
+            summary = finalRes.summary,
+            inputTokens = fullTokens,
+            outputTokens = finalRes.outputTokens,
+            elapsedSeconds = (System.nanoTime() - startNs) / 1_000_000_000.0,
+            chunksProcessed = chunks.size,
+            keywordOverlap = overlap,
+            warning = warning,
+        )
+    }
+
+    private suspend fun summarizeWithFallback(
+        text: String,
+        maxNewTokens: Int,
+        minNewTokens: Int,
+        repetitionPenalty: Float,
+        noRepeatNgramSize: Int,
+        maxInputTokens: Int,
+        minKeywordOverlap: Double,
+    ): SummaryResult {
+        val primary = summarizeSingleChunk(
+            text = text,
+            maxNewTokens = maxNewTokens,
+            minNewTokens = minNewTokens,
+            repetitionPenalty = repetitionPenalty,
+            noRepeatNgramSize = noRepeatNgramSize,
+            maxInputTokens = maxInputTokens,
+        )
+        val primaryOverlap = computeKeywordOverlap(text, primary.summary)
+        if (primaryOverlap >= minKeywordOverlap) {
+            return primary.copy(keywordOverlap = primaryOverlap)
+        }
+
+        val retry = summarizeSingleChunk(
+            text = text,
+            maxNewTokens = (maxNewTokens + 64).coerceIn(256, 384),
+            minNewTokens = minNewTokens.coerceAtMost(16),
+            repetitionPenalty = (repetitionPenalty - 0.15f).coerceIn(1.0f, 1.1f),
+            noRepeatNgramSize = if (noRepeatNgramSize >= 3) 2 else noRepeatNgramSize,
+            maxInputTokens = maxInputTokens,
+        )
+        val retryOverlap = computeKeywordOverlap(text, retry.summary)
+
+        val best = if (retryOverlap > primaryOverlap) {
+            retry.copy(keywordOverlap = retryOverlap)
+        } else {
+            primary.copy(keywordOverlap = primaryOverlap)
+        }
+
+        return if (best.keywordOverlap < minKeywordOverlap) {
+            best.copy(
+                warning = "Cảnh báo: Bản tóm tắt có độ trùng khớp từ khóa thấp (${(best.keywordOverlap * 100).toInt()}%) so với văn bản gốc."
+            )
+        } else {
+            best
+        }
+    }
+
+    private suspend fun summarizeSingleChunk(
+        text: String,
+        maxNewTokens: Int,
+        minNewTokens: Int,
+        repetitionPenalty: Float,
+        noRepeatNgramSize: Int,
+        maxInputTokens: Int,
+    ): SummaryResult {
+        val startNs = System.nanoTime()
+        val prompt = formatPrompt(text)
         val inputIds = tokenizer.encode(prompt, addEos = true, maxLength = maxInputTokens)
         val seqLen = inputIds.size
         val attentionMask = LongArray(seqLen) { 1L }
@@ -66,7 +232,6 @@ class ViT5Summarizer private constructor(
         val generated = ArrayList<Int>(maxNewTokens + 1).apply { add(DECODER_START_TOKEN_ID) }
 
         try {
-            // 1. Run Encoder
             encoderResult = encoderSession.run(
                 mapOf(
                     "input_ids" to inputIdsTensor,
@@ -75,7 +240,6 @@ class ViT5Summarizer private constructor(
             )
             val encoderHiddenTensor = encoderResult.get(0) as OnnxTensor
 
-            // 2. Autoregressive Decoding with KV-cache
             val emptyKvShape = longArrayOf(1L, NUM_HEADS.toLong(), 0L, HEAD_DIM.toLong())
             val emptyKvTensor = OnnxTensor.createTensor(env, FloatBuffer.allocate(0), emptyKvShape)
 
@@ -84,7 +248,6 @@ class ViT5Summarizer private constructor(
             val pastEncK = arrayOfNulls<OnnxTensor>(NUM_DECODER_LAYERS)
             val pastEncV = arrayOfNulls<OnnxTensor>(NUM_DECODER_LAYERS)
 
-            // Keep references to previous step's OrtSession.Result so its tensors stay alive
             var step0Result: OrtSession.Result? = null
             var prevStepResult: OrtSession.Result? = null
 
@@ -122,14 +285,12 @@ class ViT5Summarizer private constructor(
                         useCacheTensor.close()
                     }
 
-                    // Extract logits: shape [1, 1, vocab_size]
                     val logitsTensor = stepResult.get(0) as OnnxTensor
                     val logitsBuf = logitsTensor.floatBuffer
                     val vocabSize = logitsBuf.remaining()
                     val logits = FloatArray(vocabSize)
                     logitsBuf.get(logits)
 
-                    // Update KV-cache pointers
                     for (layer in 0 until NUM_DECODER_LAYERS) {
                         val base = 1 + layer * 4
                         pastDecK[layer] = stepResult.get(base) as OnnxTensor
@@ -140,7 +301,6 @@ class ViT5Summarizer private constructor(
                         }
                     }
 
-                    // Release older decoder result (keep step0Result alive for encoder KV)
                     if (step == 0) {
                         step0Result = stepResult
                     } else {
@@ -148,7 +308,6 @@ class ViT5Summarizer private constructor(
                         prevStepResult = stepResult
                     }
 
-                    // Repetition penalty
                     if (repetitionPenalty != 1.0f && generated.size > 1) {
                         val seen = HashSet<Int>(generated.size)
                         for (i in 1 until generated.size) seen.add(generated[i])
@@ -163,7 +322,6 @@ class ViT5Summarizer private constructor(
                         }
                     }
 
-                    // No-repeat n-gram blocking
                     if (noRepeatNgramSize > 0 && generated.size >= noRepeatNgramSize) {
                         val banned = getBannedNgramTokens(generated, noRepeatNgramSize)
                         for (tokId in banned) {
@@ -173,7 +331,6 @@ class ViT5Summarizer private constructor(
                         }
                     }
 
-                    // Minimum length enforcement
                     if (step < minNewTokens && EOS_TOKEN_ID in logits.indices) {
                         logits[EOS_TOKEN_ID] = -1e9f
                     }
@@ -204,12 +361,45 @@ class ViT5Summarizer private constructor(
         val outputTokens = if (generated.size > 1) generated.subList(1, generated.size) else emptyList()
         val summary = tokenizer.decode(outputTokens, skipSpecialTokens = true)
         val elapsedSec = (System.nanoTime() - startNs) / 1_000_000_000.0
-        SummaryResult(
+        return SummaryResult(
             summary = summary,
             inputTokens = seqLen,
             outputTokens = outputTokens.size,
             elapsedSeconds = elapsedSec,
         )
+    }
+
+    private fun splitIntoChunks(text: String, chunkSize: Int, chunkOverlap: Int): List<String> {
+        val sentences = SENTENCE_SPLIT_REGEX.split(text).map { it.trim() }.filter { it.isNotEmpty() }
+        if (sentences.isEmpty()) return listOf(text)
+
+        val sentLens = sentences.map { tokenizer.encode(it, addEos = false, maxLength = 100_000).size }
+        val chunks = ArrayList<String>()
+        var i = 0
+        val n = sentences.size
+        while (i < n) {
+            val cur = ArrayList<String>()
+            var curLen = 0
+            val startI = i
+            while (i < n) {
+                val sLen = sentLens[i]
+                if (cur.isNotEmpty() && curLen + sLen > chunkSize) break
+                cur.add(sentences[i])
+                curLen += sLen
+                i++
+            }
+            chunks.add(cur.joinToString(" "))
+            if (i >= n) break
+
+            var backTokens = 0
+            var backIdx = i
+            while (backIdx > startI + 1 && backTokens < chunkOverlap) {
+                backIdx--
+                backTokens += sentLens[backIdx]
+            }
+            i = backIdx
+        }
+        return chunks
     }
 
     override fun close() {
@@ -223,6 +413,38 @@ class ViT5Summarizer private constructor(
         private const val HEAD_DIM = 64
         private const val DECODER_START_TOKEN_ID = 0
         private const val EOS_TOKEN_ID = 1
+
+        private val SENTENCE_SPLIT_REGEX = Regex("(?<=[.!?…\\n])\\s+")
+        private val WORD_REGEX = Regex("\\p{L}+")
+
+        private val VI_STOPWORDS = setOf(
+            "và", "của", "là", "các", "có", "được", "trong", "cho", "với", "những",
+            "một", "đã", "không", "tại", "từ", "về", "để", "này", "khi", "đến",
+            "cũng", "như", "trên", "sau", "theo", "nhiều", "người", "sẽ", "vào",
+            "ra", "lại", "nhưng", "hay", "hoặc", "nếu", "thì", "vì", "do", "bởi",
+            "bị", "đang", "rất", "hơn", "nhất", "còn", "chỉ", "mới", "qua", "giữa",
+            "đó", "đây", "tôi", "bạn", "chúng", "họ", "nó", "ông", "bà",
+            "năm", "ngày", "tháng", "việc", "sự", "nhằm", "cùng", "rằng", "thêm",
+        )
+
+        private fun formatPrompt(text: String): String =
+            if (text.lowercase().startsWith("vietnews:")) text else "vietnews: $text"
+
+        fun computeKeywordOverlap(sourceText: String, summaryText: String): Double {
+            val src = extractKeywords(sourceText)
+            val sum = extractKeywords(summaryText)
+            if (src.isEmpty() || sum.isEmpty()) return 0.0
+            val shared = sum.count { it in src }
+            return shared.toDouble() / sum.size.toDouble()
+        }
+
+        private fun extractKeywords(text: String): Set<String> {
+            val norm = Normalizer.normalize(text, Normalizer.Form.NFC).lowercase()
+            return WORD_REGEX.findAll(norm)
+                .map { it.value }
+                .filter { it.length >= 2 && it !in VI_STOPWORDS }
+                .toSet()
+        }
 
         suspend fun load(modelDir: File): ViT5Summarizer = withContext(Dispatchers.IO) {
             val tokFile = File(modelDir, "tokenizer.json")

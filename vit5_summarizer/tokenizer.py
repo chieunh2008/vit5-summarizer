@@ -114,7 +114,7 @@ class ViT5Tokenizer:
         self,
         text: str,
         add_eos: bool = True,
-        max_length: int = 512,
+        max_length: int = 1024,
     ) -> List[int]:
         normalized = self._normalize(text)
         ids: List[int] = []
@@ -145,6 +145,7 @@ class ViT5Tokenizer:
             if 0 <= tid < len(self.id_to_token):
                 pieces.append(self.id_to_token[tid])
         text = "".join(pieces).replace(METASPACE, " ")
+        text = unicodedata.normalize("NFC", text)
         text = _MULTI_SPACE_RE.sub(" ", text).strip()
         # Clean up Vietnamese punctuation spacing produced by Vietnews training data
         text = re.sub(r"\s+([.,;:!?%)\]])", r"\1", text)
